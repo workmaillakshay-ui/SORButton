@@ -327,6 +327,15 @@ def process_all_submissions(submissions: list[dict]) -> list[list]:
 
 # ─── Google Sheets helpers ────────────────────────────────────────────────────
 
+def col_letter(n: int) -> str:
+    """1 -> 'A', 2 -> 'B', 27 -> 'AA', etc."""
+    letters = ""
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        letters = chr(65 + rem) + letters
+    return letters
+
+
 def get_or_create_sheet(client: gspread.Client, spreadsheet_id: str) -> gspread.Worksheet:
     ss = client.open_by_key(spreadsheet_id)
     try:
@@ -341,7 +350,7 @@ def get_or_create_sheet(client: gspread.Client, spreadsheet_id: str) -> gspread.
 def setup_headers(ws: gspread.Worksheet):
     if ws.row_values(1) == HEADERS:
         return
-    ws.update("A1", [HEADERS])
+    ws.update(range_name="A1", values=[HEADERS])
     sheet_id = ws.id
     ws.spreadsheet.batch_update({"requests": [
         {
@@ -424,16 +433,32 @@ def clear_sheet_body(ws: gspread.Worksheet):
     """
     total_rows = ws.row_count
     if total_rows > 1:
-        ws.batch_clear([f"A2:{gspread.utils.rowcol_to_a1(total_rows, len(HEADERS))}"])
+        last_col = col_letter(len(HEADERS))
+        ws.batch_clear([f"A2:{last_col}{total_rows}"])
     log.info("Cleared existing data rows (kept header).")
 
 
 def write_all_rows(ws: gspread.Worksheet, rows: list[list]):
+    """
+    Writes directly to an explicit A2:<last_col><last_row> range instead of
+    ws.append_rows(). append_rows() asks the Sheets API to auto-detect where
+    a 'table' ends by scanning the FULL WIDTH of every row - not just our
+    A:E columns - so a single stray value anywhere else in the sheet (old
+    leftover data, a note, a formatted-but-empty cell) is enough to make it
+    anchor the append somewhere completely different from row 2. Writing to
+    a computed, explicit range removes that ambiguity entirely: it always
+    lands exactly at A2, no matter what else is on the sheet.
+    """
     if not rows:
         log.info("No rows to write.")
         return
-    ws.append_rows(rows, value_input_option="USER_ENTERED")
-    log.info("Wrote %d fresh rows.", len(rows))
+
+    last_row = 1 + len(rows)  # header occupies row 1
+    last_col = col_letter(len(HEADERS))
+    range_name = f"A2:{last_col}{last_row}"
+
+    ws.update(range_name=range_name, values=rows, raw=False)  # raw=False == USER_ENTERED
+    log.info("Wrote %d fresh rows to %s.", len(rows), range_name)
 
 
 # ─── Core sync (shared by CLI + Cloud Function entry points) ─────────────────
