@@ -1,5 +1,5 @@
 import os
-import sys
+import json
 import time
 import logging
 import requests
@@ -13,7 +13,11 @@ PAGE_SIZE         = 1000  # JotForm's hard max per request is 1000; loop below p
 THREAD_PAGE_SIZE  = 1000
 REQUEST_DELAY     = 0.15
 MAX_WORKERS       = 12    # concurrent submission-thread fetches; lower this if you hit 429s
-HEADERS = ["Unique ID", "Submission Date", "Status", "Approval Status", "Date"]
+# New columns are added after the original five, so existing references to A:E still work.
+HEADERS = [
+    "Unique ID", "Submission Date", "Status", "Approval Status", "Date",
+    "Pending/Expired On", "Pending/Expired Since", "Next Stage",
+]
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -172,7 +176,6 @@ def _initial_recipients(events: list[dict]) -> str:
             raw = details.get("assigneeEmails")
             if raw:
                 try:
-                    import json
                     return ", ".join(json.loads(raw).values())
                 except Exception:
                     pass
@@ -183,12 +186,15 @@ DECISION_ACTION_TYPES = {"APPROVE_REJECT", "MULTIPLE_APPROVE_REJECT", "EXPIRE"}
 
 
 def parse_one_step(events: list[dict]) -> dict:
-    """Returns {email, action_time, status} for a single approval step's events."""
+    """Returns {email, since, action_time, status} for a single approval step."""
     acting_email = _initial_recipients(events)
+    # When the current assignee got it: step start, or the latest reassignment
+    since = min((e.get("timestamp", "") for e in events if e.get("timestamp")), default="")
 
     for e in events:
         if e["actionType"] == "REASSIGN":
             acting_email = e.get("actionDetails", {}).get("newAssigneeEmail", acting_email)
+            since = e.get("timestamp", since)
 
     action_time = ""
     status = "Pending"
@@ -210,12 +216,8 @@ def parse_one_step(events: list[dict]) -> dict:
             elif outcome_type == "REJECT":
                 status = "Rejected"
             else:
-                # Custom/non-standard outcome - e.g. an "Expire"/timeout
-                # button, a designer-added "Escalate"/"Hold" button, or (as
-                # seen here) a MULTIPLE_APPROVE_REJECT with no type at all
-                # because the whole multi-assignee step timed out
-                # (cancelReason: "EXPIRED"). Pull the real label from
-                # wherever JotForm put it, in priority order.
+                # Custom/non-standard outcome, or a multi-assignee step that
+                # timed out (cancelReason: "EXPIRED"). Use JotForm's label.
                 outcome_info = details.get("outcomeInfo", {}) or {}
                 cancel_reason = details.get("cancelReason", "")
                 status = (
@@ -229,33 +231,32 @@ def parse_one_step(events: list[dict]) -> dict:
             break
 
     if not decided:
-        # No decision was reached - check whether the step actually errored
-        # out (e.g. the next approver's email field was empty/invalid, so
-        # JotForm couldn't even send the assignment). This is NOT the same
-        # as "waiting on someone" - it needs human attention.
+        # No decision - check whether the step errored out (e.g. empty or
+        # invalid approver email), which needs human attention.
         for e in events:
             if e["actionType"] == "FAIL":
                 status = "Failed"
                 action_time = e.get("timestamp", "")
                 break
 
-    return {"email": acting_email, "action_time": action_time, "status": status}
+    return {"email": acting_email, "since": since, "action_time": action_time, "status": status}
+
+
+def is_expired(status: str) -> bool:
+    s = status.lower()
+    return "expire" in s or "timeout" in s or "timed out" in s
 
 
 def compute_walk_status(thread: list[dict]) -> dict:
     """
-    Filters to the latest workflow instance (in case this submission was
-    edited/restarted), auto-discovers its approval steps in chronological
-    order, and walks them:
-      - First step found Rejected -> "Rejected", date = that step's action_time.
-      - First step found with a non-approve/reject CUSTOM outcome (e.g. an
-        "Expire"/timeout button) -> that outcome's own label, date = its
-        action_time.
-      - All discovered steps Approved -> "Approved", date = the LAST step's
-        action_time (i.e. the final approval, meaning every approval step
-        is done).
-      - Otherwise -> "Pending", date blank.
-      - No approval steps found in the thread at all -> "Pending", date blank.
+    Walks the latest workflow instance's approval steps in order.
+
+    An expired step does NOT stop the walk if a later approval step exists
+    (the workflow moved on to another approver).
+
+    who / since describe the current pending approver, or the approver who let
+    the last step expire. next_stage is the approver it is now with,
+    "Approved" when every stage is finished, or why nobody is next.
     """
     thread = filter_to_latest_instance(thread)
 
@@ -265,41 +266,48 @@ def compute_walk_status(thread: list[dict]) -> dict:
         by_elem.setdefault(eid, []).append(event)
 
     step_order = discover_approval_steps(thread)
+    def result(status, next_stage, date="", who="", since=""):
+        return {"status": status, "date": date, "who": who,
+                "since": since, "next_stage": next_stage}
+
     if not step_order:
-        return {"status": "Pending", "date": ""}
+        return result("Pending", "")
 
     last_action_time = ""
-    for eid in step_order:
+    for i, eid in enumerate(step_order):
         step = parse_one_step(by_elem.get(eid, []))
-        if step["status"] == "Rejected":
-            return {"status": "Rejected", "date": step["action_time"]}
-        if step["status"] == "Failed":
-            return {"status": "Failed", "date": step["action_time"]}
-        if step["status"] == "Pending":
-            return {"status": "Pending", "date": ""}
-        if step["status"] != "Approved":
-            # Custom outcome (e.g. Expired/timed out) - report it as-is
-            return {"status": step["status"], "date": step["action_time"]}
-        last_action_time = step["action_time"]  # Approved -> keep walking
+        status = step["status"]
 
-    return {"status": "Approved", "date": last_action_time}
+        if is_expired(status):
+            if i + 1 < len(step_order):
+                continue  # moved on to another approver
+            return result(status, "No next approver", step["action_time"],
+                          step["email"], step["action_time"])
+        if status == "Pending":
+            return result("Pending", step["email"], who=step["email"], since=step["since"])
+        if status != "Approved":
+            # Rejected, Failed, or another custom outcome
+            return result(status, status, step["action_time"])
+        last_action_time = step["action_time"]
+
+    return result("Approved", "Approved", last_action_time)
 
 
 def build_row(sub: dict, thread: list[dict]) -> list:
-    unique_id = parse_unique_id(sub)
-    submission_date = sub.get("created_at", "")
-    raw_status = sub.get("status", "")  # e.g. ACTIVE
-
-    # Approval Status is driven entirely by the step-by-step walk of the
-    # thread's actual approval events (compute_walk_status), NOT by the
-    # form's own 'overallStatus' field. The Date column is only populated
-    # when the walk says every discovered approval step is Approved -
-    # i.e. the workflow is fully done - otherwise it stays blank.
     walk = compute_walk_status(thread)
-    approval_status = walk["status"]
+    # Date is filled only once the workflow is fully approved
     date = walk["date"] if walk["status"] == "Approved" else ""
 
-    return [unique_id, submission_date, raw_status, approval_status, date]
+    return [
+        parse_unique_id(sub),
+        sub.get("created_at", ""),
+        sub.get("status", ""),  # e.g. ACTIVE
+        walk["status"],
+        date,
+        walk["who"],
+        walk["since"],
+        walk["next_stage"],
+    ]
 
 
 def process_submission(sub: dict) -> list:
@@ -342,8 +350,11 @@ def get_or_create_sheet(client: gspread.Client, spreadsheet_id: str) -> gspread.
         ws = ss.worksheet(SHEET_NAME)
         log.info("Found existing sheet: '%s'", SHEET_NAME)
     except gspread.WorksheetNotFound:
-        ws = ss.add_worksheet(title=SHEET_NAME, rows=5000, cols=len(HEADERS) + 2)
+        ws = ss.add_worksheet(title=SHEET_NAME, rows=5000, cols=len(HEADERS))
         log.info("Created new sheet: '%s'", SHEET_NAME)
+    # An existing tab may be too narrow for the new columns
+    if ws.col_count < len(HEADERS):
+        ws.add_cols(len(HEADERS) - ws.col_count)
     return ws
 
 
@@ -426,11 +437,7 @@ def setup_conditional_formatting(ws: gspread.Worksheet):
 
 
 def clear_sheet_body(ws: gspread.Worksheet):
-    """
-    Wipes every row below the header (row 1), leaving the header row and its
-    formatting untouched. Used instead of the old upsert-by-Unique-ID logic
-    so every run produces a clean, fully-fresh rewrite of the data.
-    """
+    """Wipes every row below the header, keeping the header and formatting."""
     total_rows = ws.row_count
     if total_rows > 1:
         last_col = col_letter(len(HEADERS))
@@ -440,20 +447,17 @@ def clear_sheet_body(ws: gspread.Worksheet):
 
 def write_all_rows(ws: gspread.Worksheet, rows: list[list]):
     """
-    Writes directly to an explicit A2:<last_col><last_row> range instead of
-    ws.append_rows(). append_rows() asks the Sheets API to auto-detect where
-    a 'table' ends by scanning the FULL WIDTH of every row - not just our
-    A:E columns - so a single stray value anywhere else in the sheet (old
-    leftover data, a note, a formatted-but-empty cell) is enough to make it
-    anchor the append somewhere completely different from row 2. Writing to
-    a computed, explicit range removes that ambiguity entirely: it always
-    lands exactly at A2, no matter what else is on the sheet.
+    Writes to an explicit A2:<last_col><last_row> range instead of
+    ws.append_rows(), so stray values elsewhere on the sheet can't shift
+    where the data lands.
     """
     if not rows:
         log.info("No rows to write.")
         return
 
     last_row = 1 + len(rows)  # header occupies row 1
+    if ws.row_count < last_row:
+        ws.add_rows(last_row - ws.row_count)
     last_col = col_letter(len(HEADERS))
     range_name = f"A2:{last_col}{last_row}"
 
@@ -483,14 +487,12 @@ def run_sync() -> dict:
     if is_new:
         setup_conditional_formatting(ws)
 
-    # Full wipe-and-rewrite: clear every data row, then re-fetch and
-    # re-write everything from scratch. No more merge-by-Unique-ID.
-    clear_sheet_body(ws)
-
     submissions = fetch_all_submissions(JOTFORM_FORM_ID)
     log.info("Fetching threads for %d submissions with %d workers ...", len(submissions), MAX_WORKERS)
     all_rows = process_all_submissions(submissions)
 
+    # Clear only after fetching succeeded, so a JotForm error leaves old data intact
+    clear_sheet_body(ws)
     log.info("Writing %d rows ...", len(all_rows))
     write_all_rows(ws, all_rows)
 
@@ -500,7 +502,6 @@ def run_sync() -> dict:
 
 # ─── Cloud Function HTTP entry point ─────────────────────────────────────────
 # Deploy with: gcloud functions deploy syncJotformToSheet --entry-point sync_http ...
-# (see deployment steps provided alongside this file)
 
 def sync_http(request):
     """HTTP-triggered Cloud Function entry point (functions-framework compatible)."""
