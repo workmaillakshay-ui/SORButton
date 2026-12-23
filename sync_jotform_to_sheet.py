@@ -2,7 +2,6 @@ import os
 import json
 import time
 import logging
-from collections import Counter, defaultdict
 import requests
 import gspread
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -15,8 +14,10 @@ THREAD_PAGE_SIZE  = 1000
 REQUEST_DELAY     = 0.15
 MAX_WORKERS       = 12    # concurrent submission-thread fetches; lower this if you hit 429s
 # New columns are added after the original five, so existing references to A:E still work.
-MIN_SAMPLES       = 3     # past examples needed before predicting a next approver
-MIN_MATCH         = 0.9   # share of examples that must agree
+# Approval order. Each entry is a form field holding an approver's email, or a
+# fixed email address for an approver who is not on the form.
+# CHECK THIS against your workflow and edit if the order differs.
+ROUTE = ["email40", "hodApprover", "headLevel"]  # Direct Manager, HOD, Head/CXO
 HEADERS = [
     "Unique ID", "Submission Date", "Status", "Approval Status", "Date",
     "Pending/Expired On", "Pending/Expired Since", "Next Stage",
@@ -259,7 +260,7 @@ def compute_walk_status(thread: list[dict]) -> dict:
 
     who / since describe the current pending approver, or the approver who let
     the last step expire. next_stage is "Approved" when every stage is
-    finished, or why nobody is next; for pending items see predict_next().
+    finished, or why nobody is next; for pending items see next_approver().
     """
     thread = filter_to_latest_instance(thread)
 
@@ -287,7 +288,7 @@ def compute_walk_status(thread: list[dict]) -> dict:
             return result(status, "No next approver", step["action_time"],
                           step["email"], step["action_time"])
         if status == "Pending":
-            # next_stage is filled in later by predict_next()
+            # next_stage is filled in by next_approver()
             return result("Pending", "", who=step["email"], since=step["since"],
                           current_step=eid)
         if status != "Approved":
@@ -298,79 +299,29 @@ def compute_walk_status(thread: list[dict]) -> dict:
     return result("Approved", "Approved", last_action_time)
 
 
-# ─── Next-approver prediction ────────────────────────────────────────────────
+# ─── Next approver ───────────────────────────────────────────────────────────
 
-def email_answers(sub: dict) -> dict:
-    """Form fields of a submission whose answer is a single email address."""
-    found = {}
-    for v in sub.get("answers", {}).values():
-        value = str(v.get("answer", "")).strip().lower()
-        if v.get("name") and "@" in value and " " not in value and "," not in value:
-            found[v["name"]] = value
-    return found
-
-
-def learn_route(data: list[tuple]) -> tuple:
+def next_approver(sub: dict, current: str) -> str:
     """
-    From all (submission, thread) pairs, learns:
-      follows[step]  - which step came after it ("" = workflow ended approved)
-      samples[step]  - (recipient, email fields) each time the step was sent
+    The person after `current` in ROUTE, skipping repeats of the current
+    person. "Approved" if nobody else is left, "Unknown" if the current
+    approver is not in ROUTE for this submission.
     """
-    follows, samples = defaultdict(Counter), defaultdict(list)
-    for sub, thread in data:
-        latest = filter_to_latest_instance(thread)
-        order = discover_approval_steps(latest)
-        fields = email_answers(sub)
-        for i, eid in enumerate(order):
-            events = [e for e in latest if str(e.get("elementID") or "") == eid]
-            recipient = _initial_recipients(events).strip().lower()
-            if recipient:
-                samples[eid].append((recipient, fields))
-            if i + 1 < len(order):
-                follows[eid][order[i + 1]] += 1
-            elif parse_one_step(events)["status"] == "Approved":
-                follows[eid][""] += 1
-    return follows, samples
+    fields = {v.get("name"): str(v.get("answer", "")) for v in sub.get("answers", {}).values()}
+    chain = [(e if "@" in e else fields.get(e, "")).strip().lower() for e in ROUTE]
+    now = {e.strip().lower() for e in current.split(",")}
 
-
-def predict_next(sub: dict, step: str, follows: dict, samples: dict) -> str:
-    """
-    Email of the approver after `step`, or "Approved" if `step` is the last one.
-    Returns "Unknown" rather than guessing when past submissions are too few
-    or disagree (e.g. the workflow branches).
-    """
-    seen = follows.get(step, Counter())
-    total = sum(seen.values())
-    if total < MIN_SAMPLES:
+    position = next((i for i, email in enumerate(chain) if email in now), None)
+    if position is None:
         return "Unknown"
-    next_step, count = seen.most_common(1)[0]
-    if count / total < MIN_MATCH:
-        return "Unknown"
-    if not next_step:
-        return "Approved"
-
-    history = samples.get(next_step, [])
-    if len(history) < MIN_SAMPLES:
-        return "Unknown"
-
-    # 1) Is the recipient taken from a form field?
-    matches = Counter(name for recipient, fields in history
-                      for name, value in fields.items() if value == recipient)
-    if matches:
-        name, hits = matches.most_common(1)[0]
-        if hits / len(history) >= MIN_MATCH:
-            return email_answers(sub).get(name, "Unknown")
-
-    # 2) Otherwise, is it always the same person?
-    recipient, hits = Counter(r for r, _ in history).most_common(1)[0]
-    return recipient if hits / len(history) >= MIN_MATCH else "Unknown"
+    return next((e for e in chain[position + 1:] if e and e not in now), "Approved")
 
 
-def build_row(sub: dict, thread: list[dict], follows: dict, samples: dict) -> list:
+def build_row(sub: dict, thread: list[dict]) -> list:
     walk = compute_walk_status(thread)
     next_stage = walk["next_stage"]
     if walk["current_step"]:
-        next_stage = predict_next(sub, walk["current_step"], follows, samples)
+        next_stage = next_approver(sub, walk["who"])
     # Date is filled only once the workflow is fully approved
     date = walk["date"] if walk["status"] == "Approved" else ""
 
@@ -405,9 +356,7 @@ def process_all_submissions(submissions: list[dict]) -> list[list]:
     # Threads arrive in random order; keep the sheet sorted by submission date
     data.sort(key=lambda pair: pair[0].get("created_at", ""))
 
-    # All threads are needed before the next approver can be predicted
-    follows, samples = learn_route(data)
-    return [build_row(sub, thread, follows, samples) for sub, thread in data]
+    return [build_row(sub, thread) for sub, thread in data]
 
 
 # ─── Google Sheets helpers ────────────────────────────────────────────────────
