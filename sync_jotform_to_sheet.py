@@ -270,9 +270,12 @@ def compute_walk_status(thread: list[dict]) -> dict:
         by_elem.setdefault(eid, []).append(event)
 
     step_order = discover_approval_steps(thread)
+    approved = []  # emails of approvers who have already approved
+
     def result(status, next_stage, date="", who="", since="", current_step=""):
         return {"status": status, "date": date, "who": who, "since": since,
-                "next_stage": next_stage, "current_step": current_step}
+                "next_stage": next_stage, "current_step": current_step,
+                "approved": approved}
 
     if not step_order:
         return result("Pending", "")
@@ -294,6 +297,7 @@ def compute_walk_status(thread: list[dict]) -> dict:
         if status != "Approved":
             # Rejected, Failed, or another custom outcome
             return result(status, status, step["action_time"])
+        approved.append(step["email"])
         last_action_time = step["action_time"]
 
     return result("Approved", "Approved", last_action_time)
@@ -301,11 +305,13 @@ def compute_walk_status(thread: list[dict]) -> dict:
 
 # ─── Next approver ───────────────────────────────────────────────────────────
 
-def next_approver(sub: dict, current: str) -> str:
+def next_approver(sub: dict, current: str, approved: list = ()) -> str:
     """
     The person after `current` in ROUTE, skipping repeats of the current
-    person. "Approved" if nobody else is left, "Unknown" if the current
-    approver is not in ROUTE for this submission.
+    person. "Approved" if nobody else is left.
+
+    If the current approver is not in ROUTE (e.g. reassigned or delegated),
+    falls back to the HOD, then the Head, whoever has not approved yet.
     """
     fields = {v.get("name"): str(v.get("answer", "")) for v in sub.get("answers", {}).values()}
     chain = [(e if "@" in e else fields.get(e, "")).strip().lower() for e in ROUTE]
@@ -313,6 +319,11 @@ def next_approver(sub: dict, current: str) -> str:
 
     position = next((i for i, email in enumerate(chain) if email in now), None)
     if position is None:
+        done = now | {e.strip().lower() for a in approved for e in a.split(",")}
+        for name in ("hodApprover", "headLevel"):
+            email = fields.get(name, "").strip().lower()
+            if email and email not in done:
+                return email
         return "Unknown"
     return next((e for e in chain[position + 1:] if e and e not in now), "Approved")
 
@@ -321,7 +332,7 @@ def build_row(sub: dict, thread: list[dict]) -> list:
     walk = compute_walk_status(thread)
     next_stage = walk["next_stage"]
     if walk["current_step"]:
-        next_stage = next_approver(sub, walk["who"])
+        next_stage = next_approver(sub, walk["who"], walk["approved"])
     # Date is filled only once the workflow is fully approved
     date = walk["date"] if walk["status"] == "Approved" else ""
 
